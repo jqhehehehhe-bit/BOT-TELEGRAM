@@ -1,0 +1,854 @@
+import os
+import asyncio
+import logging
+import tempfile
+import shutil
+from pathlib import Path
+from urllib.parse import urlparse
+import re
+import requests
+import json
+from datetime import datetime
+import time
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
+import yt_dlp
+
+# Configuración de logging
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# Reducir logs innecesarios
+logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('yt_dlp').setLevel(logging.WARNING)
+
+# Token del bot
+BOT_TOKEN = "7610804255:AAGdoenOxMKemGcuT_SeoQbWrALIGgNnrLw"
+
+# Directorio temporal para descargas
+TEMP_DIR = Path(tempfile.mkdtemp())
+
+# API de TikWM solo para carruseles de fotos
+TIKWM_API = "https://www.tikwm.com/api/"
+
+class MediaDownloaderBot:
+    def __init__(self):
+        self.application = Application.builder().token(BOT_TOKEN).build()
+        self.pending_downloads = {}
+        self.download_queue = {}
+        self.setup_handlers()
+
+    def setup_handlers(self):
+        """Configura los manejadores de comandos y mensajes"""
+        self.application.add_handler(CommandHandler("start", self.start_command))
+        self.application.add_handler(CommandHandler("help", self.help_command))
+        self.application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_url))
+        self.application.add_handler(CallbackQueryHandler(self.handle_callback))
+
+    async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Comando de inicio"""
+        welcome_text = """
+🎬 **Bot Descargador Multimedia Inteligente** 🎵
+
+✨ **Detección automática de contenido:**
+• 📹 **Videos** - Descarga automática en la mejor calidad
+• 🎵 **Audio** - Extracción automática de audio
+• 📸 **Carruseles** - Fotos enviadas por separado
+• 📊 **Info completa** - Título, vistas, likes, duración
+
+🎯 **Plataformas soportadas:**
+• **TikTok** 📱 - Videos, audio y carruseles de fotos
+• **YouTube** 🎥 - Videos y audio de alta calidad  
+• **Instagram** 📸 - Posts, stories y reels
+• **Twitter/X** 🐦 - Videos y fotos
+• **Facebook** 📘 - Videos públicos
+• **Vimeo, Dailymotion** y muchas más...
+
+💡 **¡Solo envía el enlace!** El bot detecta automáticamente qué tipo de contenido es y te da las opciones disponibles.
+
+🚀 **Características especiales:**
+• Carruseles TikTok enviados foto por foto
+• Información detallada del contenido
+• Detección inteligente de audio/video
+• Sin archivos ZIP, todo por separado
+        """
+        await update.message.reply_text(welcome_text, parse_mode='Markdown')
+
+    async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Comando de ayuda"""
+        help_text = """
+📖 **Guía completa de uso:**
+
+**🎯 Proceso automático:**
+1️⃣ **Envía cualquier URL** de contenido multimedia
+2️⃣ **El bot analiza** automáticamente el contenido
+3️⃣ **Muestra opciones** disponibles según lo que detecte
+4️⃣ **Descargas individuales** - cada archivo por separado
+
+**📱 Funciones especiales TikTok:**
+• **🖼️ Carruseles** - Detecta automáticamente si hay múltiples fotos
+• **📊 Info completa** - Título, autor, vistas, likes, comentarios
+• **🎵 Audio extraído** - Audio original del video
+• **📹 Video HD** - Mejor calidad disponible
+
+**⚡ Detección inteligente:**
+• **Solo video** → Muestra botón Video + Audio
+• **Solo audio** → Muestra botón Audio únicamente  
+• **Carrusel fotos** → Muestra botón Fotos + info
+• **Video + fotos** → Muestra todas las opciones
+
+**📊 Información mostrada:**
+• 📝 **Título** y descripción
+• 👤 **Autor** del contenido
+• 👀 **Vistas** totales
+• ❤️ **Likes** recibidos
+• 💬 **Comentarios** (si disponible)
+• ⏱️ **Duración** (para videos)
+
+**🛡️ Límites de seguridad:**
+• Videos: máximo 10 minutos
+• Archivos: máximo 50MB
+• Carruseles: máximo 12 fotos
+• Un proceso por usuario a la vez
+
+**💡 Consejos:**
+• URLs públicas funcionan mejor
+• Enlaces acortados se expanden automáticamente
+• Si falla, verifica que el contenido sea público
+        """
+        await update.message.reply_text(help_text, parse_mode='Markdown')
+
+    def clean_filename(self, filename):
+        """Limpia el nombre del archivo"""
+        if not filename:
+            return "download"
+        filename = re.sub(r'[<>:"/\\|?*]', '', filename)
+        filename = re.sub(r'\s+', ' ', filename).strip()
+        filename = re.sub(r'[^\w\s\-\.\(\)\[\]]', '', filename)
+        return filename[:60] if len(filename) > 60 else filename
+
+    def format_number(self, num):
+        """Formatea números grandes para mostrar"""
+        if not num:
+            return "0"
+        
+        try:
+            num = int(num)
+            if num >= 1000000:
+                return f"{num/1000000:.1f}M"
+            elif num >= 1000:
+                return f"{num/1000:.1f}K"
+            else:
+                return str(num)
+        except:
+            return str(num)
+
+    async def analyze_tiktok_content(self, url):
+        """Analiza contenido de TikTok y determina qué opciones mostrar"""
+        try:
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Referer': 'https://www.tikwm.com/',
+                'Accept': 'application/json, text/plain, */*',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            }
+            
+            clean_url = url.split('?')[0]
+            
+            payload = {
+                'url': clean_url,
+                'count': 12,
+                'cursor': 0,
+                'web': 1,
+                'hd': 1
+            }
+            
+            response = requests.post(TIKWM_API, data=payload, headers=headers, timeout=20)
+            
+            if response.status_code == 200:
+                data = response.json()
+                if data.get('code') == 0 and 'data' in data:
+                    result_data = data['data']
+                    
+                    # Información básica
+                    title = result_data.get('title', 'TikTok Video')
+                    author_info = result_data.get('author', {})
+                    author = author_info.get('unique_id', 'unknown')
+                    author_name = author_info.get('nickname', author)
+                    
+                    # Estadísticas
+                    stats = {
+                        'views': self.format_number(result_data.get('play_count', 0)),
+                        'likes': self.format_number(result_data.get('digg_count', 0)),
+                        'comments': self.format_number(result_data.get('comment_count', 0)),
+                        'shares': self.format_number(result_data.get('share_count', 0)),
+                        'duration': result_data.get('duration', 0)
+                    }
+                    
+                    # Analizar contenido disponible
+                    content_analysis = {
+                        'has_video': False,
+                        'has_audio': False,
+                        'has_images': False,
+                        'image_count': 0
+                    }
+                    
+                    # Verificar video
+                    if any(key in result_data for key in ['hdplay', 'play', 'wmplay']):
+                        content_analysis['has_video'] = True
+                    
+                    # Verificar audio
+                    if any(key in result_data for key in ['music', 'music_info']):
+                        content_analysis['has_audio'] = True
+                    
+                    # Verificar imágenes (carrusel)
+                    if 'images' in result_data and result_data['images']:
+                        content_analysis['has_images'] = True
+                        content_analysis['image_count'] = len(result_data['images'])
+                    
+                    # URLs de descarga
+                    download_urls = {}
+                    
+                    if result_data.get('hdplay'):
+                        download_urls['video'] = result_data['hdplay']
+                    elif result_data.get('play'):
+                        download_urls['video'] = result_data['play']
+                    elif result_data.get('wmplay'):
+                        download_urls['video'] = result_data['wmplay']
+                    
+                    if result_data.get('music'):
+                        download_urls['audio'] = result_data['music']
+                    elif result_data.get('music_info', {}).get('play'):
+                        download_urls['audio'] = result_data['music_info']['play']
+                    
+                    if result_data.get('images'):
+                        download_urls['images'] = result_data['images'][:12]  # Máximo 12
+                    
+                    return {
+                        'success': True,
+                        'title': title,
+                        'author': author,
+                        'author_name': author_name,
+                        'stats': stats,
+                        'content_analysis': content_analysis,
+                        'download_urls': download_urls,
+                        'platform': 'TikTok'
+                    }
+            
+            return {'success': False, 'error': 'No se pudo analizar el contenido de TikTok'}
+            
+        except Exception as e:
+            logger.error(f"Error analizando TikTok: {e}")
+            return {'success': False, 'error': str(e)}
+
+    def create_smart_keyboard(self, content_info, url_key):
+        """Crea teclado inteligente basado en el contenido detectado"""
+        keyboard = []
+        
+        if content_info.get('content_analysis'):
+            analysis = content_info['content_analysis']
+            
+            # Primera fila - opciones principales
+            first_row = []
+            if analysis.get('has_video'):
+                first_row.append(InlineKeyboardButton("📹 Video", callback_data=f"video:{url_key}"))
+            if analysis.get('has_audio'):
+                first_row.append(InlineKeyboardButton("🎵 Audio", callback_data=f"audio:{url_key}"))
+            
+            if first_row:
+                keyboard.append(first_row)
+            
+            # Segunda fila - carrusel de fotos si existe
+            if analysis.get('has_images'):
+                count = analysis.get('image_count', 0)
+                keyboard.append([
+                    InlineKeyboardButton(f"📸 Fotos ({count})", callback_data=f"photos:{url_key}")
+                ])
+        else:
+            # Teclado estándar si no hay análisis específico
+            keyboard = [
+                [
+                    InlineKeyboardButton("📹 Video", callback_data=f"video:{url_key}"),
+                    InlineKeyboardButton("🎵 Audio", callback_data=f"audio:{url_key}")
+                ],
+                [
+                    InlineKeyboardButton("📸 Fotos", callback_data=f"photos:{url_key}")
+                ]
+            ]
+        
+        # Fila de cancelar
+        keyboard.append([
+            InlineKeyboardButton("❌ Cancelar", callback_data="cancel")
+        ])
+        
+        return InlineKeyboardMarkup(keyboard)
+
+    def create_content_info_message(self, content_info):
+        """Crea mensaje con información del contenido"""
+        if not content_info.get('success'):
+            return "🎯 **Contenido detectado**\n\nElige qué deseas descargar:"
+        
+        platform = content_info.get('platform', 'Desconocida')
+        title = content_info.get('title', 'Sin título')[:100]
+        author = content_info.get('author_name', content_info.get('author', 'Desconocido'))
+        stats = content_info.get('stats', {})
+        analysis = content_info.get('content_analysis', {})
+        
+        message = f"🎯 **{platform} - Contenido detectado**\n\n"
+        message += f"📝 **Título:** {title}\n"
+        message += f"👤 **Autor:** {author}\n\n"
+        
+        # Estadísticas si están disponibles
+        if stats.get('views') and stats['views'] != '0':
+            message += f"👀 **Vistas:** {stats['views']}\n"
+        if stats.get('likes') and stats['likes'] != '0':
+            message += f"❤️ **Likes:** {stats['likes']}\n"
+        if stats.get('comments') and stats['comments'] != '0':
+            message += f"💬 **Comentarios:** {stats['comments']}\n"
+        if stats.get('duration') and stats['duration'] > 0:
+            duration = stats['duration']
+            message += f"⏱️ **Duración:** {duration}s\n"
+        
+        message += "\n"
+        
+        # Contenido disponible
+        message += "📋 **Contenido disponible:**\n"
+        if analysis.get('has_video'):
+            message += "• 📹 Video en alta calidad\n"
+        if analysis.get('has_audio'):
+            message += "• 🎵 Audio extraído\n"
+        if analysis.get('has_images'):
+            count = analysis.get('image_count', 0)
+            message += f"• 📸 Carrusel de {count} fotos\n"
+        
+        message += "\n¿Qué deseas descargar?"
+        
+        return message
+
+    async def handle_url(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Maneja URLs con análisis inteligente"""
+        user_id = update.effective_user.id
+        
+        # Control anti-spam
+        if user_id in self.download_queue:
+            await update.message.reply_text("⏳ Ya tienes una descarga en proceso. Espera a que termine.")
+            return
+
+        url = update.message.text.strip()
+        
+        # Validar URL
+        try:
+            result = urlparse(url)
+            if not all([result.scheme, result.netloc]):
+                await update.message.reply_text("❌ Por favor, envía una URL válida")
+                return
+        except:
+            await update.message.reply_text("❌ URL no válida")
+            return
+
+        # Mostrar mensaje de análisis
+        analysis_msg = await update.message.reply_text("🔍 Analizando contenido...")
+
+        # Generar clave única
+        timestamp = int(time.time())
+        url_key = f"{user_id}_{timestamp}"
+        
+        content_info = {'success': False}
+        
+        # Análisis específico para TikTok
+        if 'tiktok.com' in url.lower():
+            content_info = await self.analyze_tiktok_content(url)
+        
+        # Guardar información para callback
+        self.pending_downloads[url_key] = {
+            'url': url,
+            'content_info': content_info
+        }
+
+        # Crear teclado y mensaje
+        keyboard = self.create_smart_keyboard(content_info, url_key)
+        message = self.create_content_info_message(content_info)
+        
+        await analysis_msg.edit_text(message, reply_markup=keyboard, parse_mode='Markdown')
+
+    async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Maneja callbacks con información inteligente"""
+        query = update.callback_query
+        await query.answer()
+
+        if query.data == "cancel":
+            await query.edit_message_text("❌ Descarga cancelada")
+            return
+
+        try:
+            download_type, url_key = query.data.split(':', 1)
+            download_data = self.pending_downloads.get(url_key)
+            
+            if not download_data:
+                await query.edit_message_text("❌ Enlace expirado, envía la URL nuevamente")
+                return
+
+            url = download_data['url']
+            content_info = download_data['content_info']
+            user_id = update.effective_user.id
+            
+            # Control de descargas simultáneas
+            if user_id in self.download_queue:
+                await query.edit_message_text("⏳ Ya tienes una descarga en proceso")
+                return
+
+            self.download_queue[user_id] = True
+
+            # Directorio temporal
+            timestamp = int(time.time())
+            user_temp_dir = TEMP_DIR / f"user_{user_id}_{timestamp}"
+            user_temp_dir.mkdir(parents=True, exist_ok=True)
+
+            try:
+                if download_type == "photos":
+                    await self.handle_photos_download(query, url, user_temp_dir, content_info)
+                elif download_type in ["video", "audio"]:
+                    await self.handle_media_download(query, url, user_temp_dir, download_type, content_info)
+
+            finally:
+                # Limpieza
+                try:
+                    if user_temp_dir.exists():
+                        shutil.rmtree(user_temp_dir)
+                except Exception as e:
+                    logger.warning(f"Error limpiando: {e}")
+
+                self.download_queue.pop(user_id, None)
+                self.pending_downloads.pop(url_key, None)
+
+        except Exception as e:
+            logger.error(f"Error en callback: {e}")
+            await query.edit_message_text(f"❌ Error: {str(e)[:50]}")
+            user_id = update.effective_user.id
+            self.download_queue.pop(user_id, None)
+
+    async def handle_photos_download(self, query, url, temp_dir, content_info):
+        """Maneja descarga de carruseles enviando fotos por separado"""
+        
+        # Solo usar TikWM para carruseles de TikTok
+        if 'tiktok.com' in url.lower() and content_info.get('success'):
+            download_urls = content_info.get('download_urls', {})
+            
+            if 'images' in download_urls and download_urls['images']:
+                images = download_urls['images']
+                title = content_info.get('title', 'TikTok Carrusel')
+                author = content_info.get('author', 'unknown')
+                
+                await query.edit_message_text(f"📸 Descargando carrusel de {len(images)} fotos...")
+                
+                successful_downloads = 0
+                
+                for i, img_url in enumerate(images):
+                    try:
+                        file_path = temp_dir / f"{self.clean_filename(title)}_{i+1:02d}.jpg"
+                        
+                        if await self.download_from_url(img_url, file_path):
+                            # Enviar cada foto por separado con info
+                            caption = f"📸 Foto {i+1}/{len(images)}\n"
+                            caption += f"📝 {title[:50]}\n"
+                            caption += f"👤 @{author}"
+                            
+                            await self.send_file(query, file_path, is_callback=True, custom_caption=caption)
+                            successful_downloads += 1
+                            
+                        await asyncio.sleep(1)  # Pausa entre envíos
+                        
+                    except Exception as e:
+                        logger.error(f"Error descargando foto {i+1}: {e}")
+                
+                if successful_downloads > 0:
+                    # Mensaje final con estadísticas
+                    final_msg = f"✅ **Carrusel completado!**\n\n"
+                    final_msg += f"📸 **{successful_downloads} fotos enviadas**\n"
+                    
+                    stats = content_info.get('stats', {})
+                    if stats.get('views') and stats['views'] != '0':
+                        final_msg += f"👀 **Vistas:** {stats['views']}\n"
+                    if stats.get('likes') and stats['likes'] != '0':
+                        final_msg += f"❤️ **Likes:** {stats['likes']}\n"
+                    
+                    await query.edit_message_text(final_msg, parse_mode='Markdown')
+                else:
+                    await query.edit_message_text("❌ No se pudieron descargar las fotos del carrusel")
+                return
+        
+        # Fallback para otras plataformas
+        await query.edit_message_text("❌ Esta URL no contiene un carrusel de fotos\n\n💡 Intenta con Video si hay contenido multimedia")
+
+    async def handle_media_download(self, query, url, temp_dir, download_type, content_info):
+        """Maneja descarga de video/audio con información del contenido"""
+        emoji = "🎵" if download_type == "audio" else "📹"
+        type_name = "audio" if download_type == "audio" else "video"
+        
+        await query.edit_message_text(f"⏳ Descargando {emoji} {type_name}...")
+        
+        # Método principal: yt-dlp
+        downloaded_file, error = await self.download_with_ytdlp(url, temp_dir, download_type)
+        
+        if downloaded_file and downloaded_file.exists():
+            # Crear caption con información del contenido
+            caption = f"{emoji} **{type_name.capitalize()} descargado**\n"
+            
+            if content_info.get('success'):
+                title = content_info.get('title', '')[:60]
+                author = content_info.get('author_name', content_info.get('author', ''))
+                stats = content_info.get('stats', {})
+                
+                caption += f"📝 **{title}**\n"
+                caption += f"👤 **{author}**\n"
+                
+                if stats.get('views') and stats['views'] != '0':
+                    caption += f"👀 {stats['views']} vistas\n"
+                if stats.get('likes') and stats['likes'] != '0':
+                    caption += f"❤️ {stats['likes']} likes\n"
+                if download_type == 'video' and stats.get('duration'):
+                    caption += f"⏱️ {stats['duration']}s\n"
+            
+            await self.send_file(query, downloaded_file, is_callback=True, custom_caption=caption)
+            await query.edit_message_text(f"✅ {emoji} ¡{type_name.capitalize()} enviado con información completa!")
+            return
+        
+        # Método de respaldo para TikTok
+        if 'tiktok.com' in url.lower() and content_info.get('success'):
+            download_urls = content_info.get('download_urls', {})
+            
+            target_url = None
+            if download_type == 'video' and 'video' in download_urls:
+                target_url = download_urls['video']
+            elif download_type == 'audio' and 'audio' in download_urls:
+                target_url = download_urls['audio']
+            
+            if target_url:
+                title = content_info.get('title', 'TikTok')
+                file_ext = '.mp4' if download_type == 'video' else '.mp3'
+                file_path = temp_dir / f"{self.clean_filename(title)}{file_ext}"
+                
+                await query.edit_message_text(f"🔄 Descargando {type_name} desde TikTok...")
+                
+                if await self.download_from_url(target_url, file_path):
+                    # Caption con información completa
+                    caption = f"{emoji} **{type_name.capitalize()} - TikTok**\n"
+                    caption += f"📝 **{content_info.get('title', '')[:50]}**\n"
+                    caption += f"👤 **@{content_info.get('author', '')}**\n"
+                    
+                    stats = content_info.get('stats', {})
+                    if stats.get('views') and stats['views'] != '0':
+                        caption += f"👀 {stats['views']} vistas • "
+                    if stats.get('likes') and stats['likes'] != '0':
+                        caption += f"❤️ {stats['likes']} likes"
+                    
+                    await self.send_file(query, file_path, is_callback=True, custom_caption=caption)
+                    await query.edit_message_text(f"✅ {emoji} ¡{type_name.capitalize()} enviado desde TikTok!")
+                    return
+        
+        # Todos los métodos fallaron
+        error_msg = f"❌ No se pudo descargar el {type_name}\n\n"
+        if error:
+            error_msg += f"**Error:** {error[:80]}\n\n"
+        error_msg += "💡 Verifica que el contenido sea público y accesible"
+        
+        await query.edit_message_text(error_msg, parse_mode='Markdown')
+
+    async def download_with_ytdlp(self, url, temp_path, format_type='video', max_retries=2):
+        """Descarga con yt-dlp optimizado"""
+        for attempt in range(max_retries):
+            try:
+                base_opts = {
+                    'outtmpl': str(temp_path / '%(title)s.%(ext)s'),
+                    'noplaylist': True,
+                    'writeinfojson': False,
+                    'http_headers': {
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+                    },
+                }
+                
+                if format_type == 'audio':
+                    base_opts.update({
+                        'format': 'bestaudio/best',
+                        'postprocessors': [{
+                            'key': 'FFmpegExtractAudio',
+                            'preferredcodec': 'mp3',
+                            'preferredquality': '192',
+                        }],
+                    })
+                else:
+                    base_opts.update({
+                        'format': 'best[height<=720]/best',
+                    })
+
+                with yt_dlp.YoutubeDL(base_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    duration = info.get('duration', 0)
+                    
+                    if duration and duration > 600:
+                        return None, "❌ Contenido muy largo (máx 10 min)"
+                    
+                    ydl.download([url])
+                    
+                    downloaded_files = list(temp_path.glob('*'))
+                    if downloaded_files:
+                        return downloaded_files[0], None
+                    
+                    return None, "❌ Archivo no encontrado"
+
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2)
+                    continue
+                return None, str(e)
+        
+        return None, "❌ Falló después de intentos"
+
+    async def download_from_url(self, url, file_path, max_size_mb=50):
+        """Descarga directa desde URL"""
+        try:
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                'Accept': '*/*',
+                'Referer': 'https://www.tiktok.com/'
+            }
+            
+            response = requests.get(url, stream=True, headers=headers, timeout=30)
+            response.raise_for_status()
+            
+            max_size = max_size_mb * 1024 * 1024
+            downloaded = 0
+            
+            with open(file_path, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if downloaded > max_size:
+                            return False
+            
+            return file_path.stat().st_size > 1024
+            
+        except Exception as e:
+            logger.error(f"Error descargando: {e}")
+            return False
+
+    async def send_file(self, update_or_query, file_path: Path, is_callback=False, custom_caption=None):
+        """Envía archivo con caption personalizado"""
+        try:
+            if not file_path.exists():
+                return
+
+            file_size = file_path.stat().st_size
+            
+            if file_size > 50 * 1024 * 1024:
+                error_msg = f"❌ Archivo muy grande ({file_size//(1024*1024)}MB)"
+                if is_callback:
+                    await update_or_query.edit_message_text(error_msg)
+                return
+
+            if is_callback:
+                chat_id = update_or_query.message.chat.id
+                bot = self.application.bot
+            else:
+                chat_id = update_or_query.effective_chat.id
+                bot = update_or_query
+
+            # Caption personalizado o por defecto
+            if custom_caption:
+                caption = custom_caption
+            else:
+                file_size_mb = round(file_size / (1024 * 1024), 1)
+                caption = f"📁 {file_path.name}\n💾 {file_size_mb}MB"
+
+            file_extension = file_path.suffix.lower()
+
+            with open(file_path, 'rb') as file_obj:
+                try:
+                    if file_extension in ['.mp4', '.mov', '.avi', '.mkv', '.webm']:
+                        if is_callback:
+                            await bot.send_video(
+                                chat_id, 
+                                file_obj, 
+                                caption=caption, 
+                                supports_streaming=True,
+                                parse_mode='Markdown',
+                                read_timeout=60,
+                                write_timeout=60
+                            )
+                        else:
+                            await bot.reply_video(
+                                file_obj, 
+                                caption=caption, 
+                                supports_streaming=True,
+                                parse_mode='Markdown'
+                            )
+                            
+                    elif file_extension in ['.mp3', '.wav', '.flac', '.ogg', '.m4a']:
+                        if is_callback:
+                            await bot.send_audio(
+                                chat_id, 
+                                file_obj, 
+                                caption=caption,
+                                parse_mode='Markdown'
+                            )
+                        else:
+                            await bot.reply_audio(
+                                file_obj, 
+                                caption=caption,
+                                parse_mode='Markdown'
+                            )
+                            
+                    elif file_extension in ['.jpg', '.jpeg', '.png', '.gif', '.webp']:
+                        if is_callback:
+                            await bot.send_photo(
+                                chat_id, 
+                                file_obj, 
+                                caption=caption,
+                                parse_mode='Markdown'
+                            )
+                        else:
+                            await bot.reply_photo(
+                                file_obj, 
+                                caption=caption,
+                                parse_mode='Markdown'
+                            )
+                            
+                    else:
+                        if is_callback:
+                            await bot.send_document(
+                                chat_id, 
+                                file_obj, 
+                                caption=caption,
+                                parse_mode='Markdown'
+                            )
+                        else:
+                            await bot.reply_document(
+                                file_obj, 
+                                caption=caption,
+                                parse_mode='Markdown'
+                            )
+
+                except Exception as send_error:
+                    # Fallback como documento
+                    logger.warning(f"Reintentando como documento: {send_error}")
+                    file_obj.seek(0)
+                    
+                    if is_callback:
+                        await bot.send_document(
+                            chat_id, 
+                            file_obj, 
+                            caption=f"📄 {caption}",
+                            parse_mode='Markdown'
+                        )
+                    else:
+                        await bot.reply_document(
+                            file_obj, 
+                            caption=f"📄 {caption}",
+                            parse_mode='Markdown'
+                        )
+
+        except Exception as e:
+            logger.error(f"Error enviando archivo: {e}")
+
+    def run(self):
+        """Ejecuta el bot"""
+        logger.info("🤖 Iniciando Bot con detección inteligente...")
+        logger.info(f"🔑 Token configurado correctamente")
+        logger.info(f"📁 Directorio temporal: {TEMP_DIR}")
+        
+        try:
+            self.application.run_polling(
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=True,
+                poll_interval=1.0,
+                timeout=20
+            )
+            
+        except KeyboardInterrupt:
+            logger.info("🛑 Bot detenido por el usuario")
+        except Exception as e:
+            logger.error(f"❌ Error ejecutando bot: {e}")
+            raise
+
+def main():
+    """Función principal"""
+    print("🚀 Iniciando Bot Descargador Multimedia con TikWM...")
+    print(f"📅 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"🔑 Token configurado: {'✅' if BOT_TOKEN else '❌'}")
+    
+    # Crear directorio temporal
+    try:
+        TEMP_DIR.mkdir(exist_ok=True)
+        print(f"📁 Directorio temporal: {TEMP_DIR}")
+    except Exception as e:
+        print(f"❌ Error creando directorio: {e}")
+        return
+    
+    # Verificar dependencias
+    missing_deps = []
+    try:
+        import yt_dlp
+    except ImportError:
+        missing_deps.append('yt-dlp')
+    
+    try:
+        import telegram
+    except ImportError:
+        missing_deps.append('python-telegram-bot')
+    
+    try:
+        import requests
+    except ImportError:
+        missing_deps.append('requests')
+    
+    if missing_deps:
+        print(f"❌ Faltan dependencias: {', '.join(missing_deps)}")
+        print(f"💡 Ejecuta: pip install {' '.join(missing_deps)}")
+        return
+    
+    print("✅ Todas las dependencias instaladas")
+    
+    # Información del bot
+    print("\n" + "="*50)
+    print("🎯 CARACTERÍSTICAS DEL BOT:")
+    print("• 📱 TikWM API para carruseles de fotos")
+    print("• 📸 Fotos enviadas por separado (no ZIP)")
+    print("• 📊 Información completa: vistas, likes, etc.")
+    print("• 🔍 Detección automática de contenido")
+    print("• 🎵 Audio y video separados")
+    print("• ⚡ Análisis inteligente de URLs")
+    print("="*50)
+    
+    bot = MediaDownloaderBot()
+    
+    try:
+        print("\n🎬 ¡Bot listo para analizar contenido!")
+        print("📱 Especializado en TikTok con carruseles")
+        print("⏹️  Ctrl+C para detener")
+        print("-" * 50)
+        
+        bot.run()
+        
+    except KeyboardInterrupt:
+        print("\n🛑 Bot detenido")
+    except Exception as e:
+        print(f"\n❌ Error: {e}")
+        logger.error(f"Error en main: {e}")
+    finally:
+        try:
+            if TEMP_DIR.exists():
+                shutil.rmtree(TEMP_DIR)
+                print("🧹 Archivos temporales limpiados")
+        except Exception as e:
+            print(f"⚠️  Error limpiando: {e}")
+        
+        print("👋 ¡Hasta luego!")
+
+if __name__ == "__main__":
+    main()
